@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.build-venv/
+build/
+dist/
+*.spec
+data/
+bin/*.exe
+.ffmpeg-*.zip
+bin/*.dll
+bin/QTfiles64/
+.ipodmanager-cache-*/
+.pytest_cache/
