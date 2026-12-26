@@ -9,5 +9,6 @@ bin/*.exe
 .ffmpeg-*.zip
 bin/*.dll
 bin/QTfiles64/
+bin/ios/
 .ipodmanager-cache-*/
 .pytest_cache/

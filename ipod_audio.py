@@ -586,7 +586,8 @@ def _filetype_desc(path: Path) -> str:
     return "AAC audio file"
 
 
-def prepare(source: Path, plan: Plan, cache: Path | None, name: str) -> Prepared:
+def prepare(source: Path, plan: Plan, cache: Path | None, name: str, *,
+            measure_sound_check: bool = True) -> Prepared:
     """Return the exact file that goes to the iPod and its iTunes metadata."""
     if plan.action == "copy":
         target = source
@@ -600,5 +601,6 @@ def prepare(source: Path, plan: Plan, cache: Path | None, name: str) -> Prepared
         _embed_cover(source, target)
         if gapless["gapless_track_flag"] and gapless["pregap"]:
             write_smpb(target, gapless)
-    return Prepared(file=target, plan=plan, sound_check=sound_check(source, target),
+    return Prepared(file=target, plan=plan,
+                    sound_check=sound_check(source, target) if measure_sound_check else 0,
                     gapless=gapless_info(target), filetype_desc=_filetype_desc(target))

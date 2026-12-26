@@ -79,6 +79,10 @@ class DeviceInfo:
 
     # ── Provenance ────────────────────────────────────────────────────
     identification_method: str = "unknown"
+    ios_udid: str = ""
+    ios_version: str = ""
+    ios_space: tuple[int, int] | None = None
+    ios_mux_port: int = 0
     _field_sources: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     # ── Computed helpers ──────────────────────────────────────────────

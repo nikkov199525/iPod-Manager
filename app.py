@@ -1,4 +1,4 @@
-"""Accessible two-pane wxWidgets interface for iPod nano 6/7."""
+"""Accessible two-pane wxWidgets interface for iPod and iPhone."""
 
 from __future__ import annotations
 
@@ -187,13 +187,20 @@ class MainFrame(wx.Frame):
         backup_id = wx.NewIdRef()
         restore_id = wx.NewIdRef()
         clear_id = wx.NewIdRef()
-        ipod_menu.Append(scan_id, "Найти iPod\tF2")
+        ipod_menu.Append(scan_id, "Найти iPod или iPhone\tF2")
+        self.ios_check = ipod_menu.Append(wx.ID_ANY, "Проверить синхронизацию iOS…")
+        self.ios_check.Enable(False)
+        self.Bind(wx.EVT_MENU, self.check_ios_sync, self.ios_check)
+        self.ios_sync_pc = ipod_menu.Append(wx.ID_ANY, "Скопировать всю музыку с iOS на компьютер…")
+        self.ios_sync_pc.Enable(False)
+        self.Bind(wx.EVT_MENU, self.sync_ios_to_pc, self.ios_sync_pc)
         ipod_menu.Append(delete_id, "Удалить выбранное")
         ipod_menu.AppendSeparator()
-        ipod_menu.Append(backup_id, "Бэкап…")
-        ipod_menu.Append(restore_id, "Восстановить…")
+        backup = ipod_menu.Append(backup_id, "Бэкап…")
+        restore = ipod_menu.Append(restore_id, "Восстановить…")
         ipod_menu.AppendSeparator()
-        ipod_menu.Append(clear_id, "Очистить медиатеку…")
+        clear = ipod_menu.Append(clear_id, "Очистить медиатеку…")
+        self.nano_actions = (backup, restore)
         menu.Append(ipod_menu, "iPod")
         self.SetMenuBar(menu)
         for command, handler in ((wx.ID_EXIT, lambda _e: self.Close()),
@@ -457,7 +464,7 @@ class MainFrame(wx.Frame):
 
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(wx.StaticText(panel, label="Устройство:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        self.device_choice = named(wx.Choice(panel), "Найденные iPod")
+        self.device_choice = named(wx.Choice(panel), "Найденные iPod и iPhone")
         self.device_choice.Bind(wx.EVT_CHOICE, self.on_device_choice)
         row.Add(self.device_choice, 1, wx.RIGHT, 5)
         box.Add(row, 0, wx.EXPAND | wx.ALL, 5)
@@ -478,7 +485,8 @@ class MainFrame(wx.Frame):
         self.category.SetSelection(0)
         self.category.Bind(wx.EVT_CHOICE, self.on_category)
         row.Add(self.category, 1, wx.RIGHT, 8)
-        row.Add(wx.StaticText(panel, label="Снижать песни до:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        self.bitrate_label = wx.StaticText(panel, label="Снижать песни до:")
+        row.Add(self.bitrate_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
         self.bitrate = named(wx.Choice(panel, choices=["Не снижать", "128 кбит/с", "192 кбит/с", "256 кбит/с"]),
                              "Битрейт при копировании песен")
         self.bitrate.SetSelection(0)
@@ -565,6 +573,11 @@ class MainFrame(wx.Frame):
         def size(value):
             return f"{value / 1024 ** 3:.1f} ГБ".replace(".", ",")
 
+        if self.device and self.device.ios_udid:
+            space = self.device.ios_space
+            self.capacity.SetValue(size(space[0]) if space else "—")
+            self.free_space.SetValue(size(space[1]) if space else "—")
+            return
         try:
             usage = shutil.disk_usage(self.device.path) if self.device else None
         except OSError:
@@ -579,7 +592,13 @@ class MainFrame(wx.Frame):
             self.devices = devices
             self.device_choice.Clear()
             for device in devices:
-                self.device_choice.Append(f"{device.ipod_name or device.display_name} — {device.path}")
+                label = device.ipod_name or device.display_name
+                if device.ios_udid:
+                    transport = "Apple Mobile Device" if device.ios_mux_port == backend.ios_usb.APPLE_PORT else "WSL"
+                    label = f"{label} — {device.display_name}, iOS {device.ios_version} ({transport})"
+                else:
+                    label = f"{label} — {device.path}"
+                self.device_choice.Append(label)
             if devices:
                 selected = next((i for i, d in enumerate(devices) if d.path == selected_path), 0)
                 self.device_choice.SetSelection(selected)
@@ -589,10 +608,12 @@ class MainFrame(wx.Frame):
             else:
                 self.device = None
                 self.library = {"tracks": [], "playlists": {}}
+                self._device_controls()
                 self.refresh_ipod_list()
-                self.SetStatusText("iPod nano 6/7 не найден. Подключите плеер и нажмите F2.")
+                self.SetStatusText("Устройства не найдены. Подключите USB и нажмите F2. "
+                                   "Для iOS без Apple Mobile Device запустите connect-ios.cmd.")
 
-        self._work("Поиск iPod…", lambda _progress: backend.scan_devices(), done)
+        self._work("Поиск iPod и iPhone…", lambda _progress: backend.scan_devices(), done)
 
     def on_device_choice(self, _event):
         index = self.device_choice.GetSelection()
@@ -607,12 +628,77 @@ class MainFrame(wx.Frame):
                 if dialog.ShowModal() != wx.ID_OK:
                     self.device = None
                     self.library = {"tracks": [], "playlists": {}}
+                    self._device_controls()
                     self.refresh_ipod_list()
                     self.refresh_space()
                     return
                 device.generation = dialog.GetStringSelection()
         self.device = device
+        self.library = {"tracks": [], "playlists": {}}
+        self._device_controls()
+        if device.ios_udid and self.category.GetStringSelection() != "Файлы":
+            self.category.SetStringSelection("Музыка")
+        self.refresh_group_values()
         self.load_device()
+
+    def _device_controls(self):
+        ios = bool(self.device and self.device.ios_udid)
+        self.ios_check.Enable(ios)
+        self.ios_sync_pc.Enable(ios)
+        self.ipod_heading.SetLabel(self.device.display_name if ios else "iPod")
+        for action in self.nano_actions:
+            action.Enable(not ios)
+        self.bitrate.Enable()
+        self.bitrate_label.Enable()
+        self.skip_verify.SetLabel("Пропускать проверку файлов после копирования" if ios else
+                                  "Пропускать проверку песен после копирования на iPod")
+        self.skip_verify.SetName(self.skip_verify.GetLabel())
+        self.ipod_heading.GetParent().Layout()
+
+    def sync_ios_to_pc(self, _event):
+        device = self.device
+        if self.busy or not device or not device.ios_udid:
+            return
+        with wx.DirDialog(self, "Выберите папку для музыки с iPod или iPhone",
+                          defaultPath=str(self.pc_folder or Path.home())) as dialog:
+            if dialog.ShowModal() != wx.ID_OK:
+                return
+            folder = Path(dialog.GetPath())
+
+        def job(progress):
+            library = backend.load_library(device)
+            tracks = [t for t in library["tracks"] if backend.track_category(t) == "Музыка"]
+            copied = backend.export_tracks(device, tracks, folder, progress)
+            return library, len(copied), len(tracks) - len(copied)
+
+        def done(result):
+            self.library, copied, existing = result
+            self.refresh_group_values()
+            if self.pc_folder == folder:
+                self.refresh_computer()
+            self.SetStatusText(f"Скопировано треков: {copied}. Уже были в папке: {existing}.")
+
+        self._work("Чтение музыки с iOS…", job, done)
+
+    def check_ios_sync(self, _event):
+        device = self.device
+        if not device or not device.ios_udid:
+            return
+
+        def job(_progress):
+            info = backend.ios_usb.sync_status(device)
+            info["library_tracks"] = len(backend.load_library(device)["tracks"])
+            return info
+
+        def done(info):
+            permission = "разрешена" if info["manual"] else "запрещена"
+            message = f"Устройство на связи. Ручная синхронизация {permission}.\n"
+            message += f"В актуальной медиатеке {info['library_tracks']} треков.\n"
+            message += "Для добавления аудио выберите раздел «Музыка» и нажмите F5."
+            self.SetStatusText(f"{device.display_name}. Ручная синхронизация {permission}.")
+            wx.MessageBox(message, "Синхронизация iOS", wx.OK | wx.ICON_INFORMATION, self)
+
+        self._work("Проверка канала синхронизации…", job, done)
 
     def load_device(self):
         if not self.device:
@@ -625,7 +711,10 @@ class MainFrame(wx.Frame):
             self.library = library
             self.refresh_group_values()
             count = len(library["tracks"])
-            self.SetStatusText(f"{device.display_name}: {count} {plural(count, 'запись', 'записи', 'записей')}.")
+            status = f"{device.display_name}: {count} {plural(count, 'запись', 'записи', 'записей')}."
+            if device.ios_udid:
+                status += " F5 — перенос музыки в обе стороны."
+            self.SetStatusText(status)
 
         self._work("Чтение базы iPod…", lambda _progress: backend.load_library(device), done)
 
@@ -637,6 +726,11 @@ class MainFrame(wx.Frame):
 
     def refresh_group_values(self):
         category = self.category.GetStringSelection()
+        files = bool(self.device and self.device.ios_udid and category == "Файлы")
+        self.group_by.Enable(not files)
+        self.group_value.Enable(not files)
+        if files:
+            self.group_by.SetSelection(0)
         group = self.group_by.GetStringSelection()
         tracks = [t for t in self.library["tracks"] if backend.track_category(t) == category]
         if group == "Исполнители":
@@ -658,9 +752,13 @@ class MainFrame(wx.Frame):
         value = self.group_value.GetStringSelection()
         self.ipod_rows = []
         if category == "Файлы":
-            root = Path(self.device.path) / "Files" if self.device else None
-            if root and root.is_dir():
-                self.ipod_rows = [{"raw_path": p, "Title": p.name} for p in root.rglob("*") if p.is_file()]
+            if self.device and self.device.ios_udid:
+                self.ipod_rows = [{"raw_path": path, "Title": path.rsplit("/", 1)[-1]}
+                                  for path in self.library.get("files", [])]
+            elif self.device:
+                root = Path(self.device.path) / "Files"
+                if root.is_dir():
+                    self.ipod_rows = [{"raw_path": p, "Title": p.name} for p in root.rglob("*") if p.is_file()]
         else:
             for track in self.library["tracks"]:
                 if backend.track_category(track) != category:
@@ -847,6 +945,10 @@ class MainFrame(wx.Frame):
             wx.MessageBox("Выберите файлы или папки на компьютере.", "Компьютер", wx.OK | wx.ICON_INFORMATION, self)
             return
         device, category, bitrate = self.device, self.category.GetStringSelection(), self._selected_bitrate()
+        if device.ios_udid and category not in ("Музыка", "Файлы"):
+            wx.MessageBox("На iOS загрузка доступна в разделах «Музыка» и «Файлы».",
+                          "Медиатека iOS", wx.OK | wx.ICON_INFORMATION, self)
+            return
         verify_copies = not self.skip_verify.GetValue()
 
         def show_committed_library(library):
@@ -912,7 +1014,9 @@ class MainFrame(wx.Frame):
             if stopped:
                 text += " Копирование остановлено по вашему выбору."
             self.SetStatusText(text)
-            if category == "Файлы":
+            if device.ios_udid and category == "Файлы":
+                self.load_device()
+            elif category == "Файлы":
                 self.refresh_ipod_list()
 
         self._work("Копирование на iPod…",
@@ -946,11 +1050,16 @@ class MainFrame(wx.Frame):
             return
         ids = set(payload.get("ids", [])) - {None}
         tracks = [t for t in self.library["tracks"] if t.get("dbid") in ids]
-        root = Path(self.device.path).resolve()
-        raw = [Path(p).resolve() for p in payload.get("files", [])]
-        if any(not p.is_relative_to(root / "Files") for p in raw):
-            wx.MessageBox("Недопустимый путь файла iPod.", "Ошибка", wx.OK | wx.ICON_ERROR, self)
-            return
+        raw = []
+        if self.device.ios_udid:
+            paths = set(payload.get("files", []))
+            tracks.extend({"raw_path": path} for path in self.library.get("files", []) if path in paths)
+        else:
+            root = Path(self.device.path).resolve()
+            raw = [Path(p).resolve() for p in payload.get("files", [])]
+            if any(not p.is_relative_to(root / "Files") for p in raw):
+                wx.MessageBox("Недопустимый путь файла iPod.", "Ошибка", wx.OK | wx.ICON_ERROR, self)
+                return
         folder = Path(folder)
         device = self.device
 
@@ -964,7 +1073,10 @@ class MainFrame(wx.Frame):
             return len(exported)
 
         def done(count):
-            self.SetStatusText(f"Скопировано с iPod: {count} {plural(count, 'файл', 'файла', 'файлов')}.")
+            status = f"Скопировано с iPod: {count} {plural(count, 'файл', 'файла', 'файлов')}."
+            if device.ios_udid and count < len(tracks):
+                status += f" Уже были в папке: {len(tracks) - count}."
+            self.SetStatusText(status)
             self.refresh_computer()
 
         self._work("Экспорт с iPod…", job, done)
@@ -1021,7 +1133,7 @@ class MainFrame(wx.Frame):
             return
         warning = ("ВНИМАНИЕ: это сотрёт все данные медиатеки выбранного iPod: "
                    "музыку, видео, подкасты, аудиокниги, плейлисты и файлы из раздела «Файлы». "
-                   "Восстановить их можно только из бэкапа. Продолжить?")
+                   "Действие необратимо. Продолжить?")
         if wx.MessageBox(warning, "Очистить медиатеку",
                          wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) != wx.YES:
             return

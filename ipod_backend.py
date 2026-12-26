@@ -25,13 +25,16 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import ipod_audio
+import ios_media
+import ios_usb
+import ios_import
 from GUI.device_scanner import scan_for_ipods
 from device_info import DeviceInfo, resolve_itdb_path, set_current_device
 from iTunesDB_Parser.parser import parse_itunesdb
 from iTunesDB_Parser.playcounts import merge_playcounts, parse_playcounts
 from iTunesDB_Writer.mhit_writer import generate_dbid
 from ipod_models import capabilities_for_family_gen
-from SyncEngine.pc_library import MEDIA_EXTENSIONS, PCTrack, PCLibrary
+from SyncEngine.pc_library import AUDIO_EXTENSIONS, MEDIA_EXTENSIONS, PCTrack, PCLibrary
 from SyncEngine.sync_executor import SyncExecutor
 from SyncEngine.transcoder import find_ffmpeg, needs_transcoding
 
@@ -59,12 +62,20 @@ class UploadVerificationError(RuntimeError):
 
 
 def scan_devices() -> list[DeviceInfo]:
-    return [d for d in scan_for_ipods()
-            if d.model_family == "iPod Nano"
-            and d.generation in ("6th Gen", "7th Gen", "(6th/7th gen)")]
+    devices = [d for d in scan_for_ipods()
+               if d.model_family == "iPod Nano"
+               and d.generation in ("6th Gen", "7th Gen", "(6th/7th gen)")]
+    try:
+        return devices + ios_usb.scan()
+    except OSError:
+        if devices:
+            return devices
+        raise
 
 
 def _root(device: DeviceInfo) -> Path:
+    if getattr(device, "ios_udid", ""):
+        raise RuntimeError("Эта операция доступна только для iPod nano.")
     root = Path(device.path).resolve()
     if not (root / "iPod_Control").is_dir():
         raise RuntimeError("iPod отключён или его файловая система недоступна.")
@@ -89,7 +100,7 @@ def _database(device: DeviceInfo) -> dict:
 
 
 def load_library(device: DeviceInfo) -> dict:
-    db = _database(device)
+    db = ios_media.library(device) if getattr(device, "ios_udid", "") else _database(device)
     tracks = db.get("mhlt", [])
     by_track_id = {t.get("trackID"): t.get("dbid") for t in tracks}
     playlists = {}
@@ -107,7 +118,7 @@ def load_library(device: DeviceInfo) -> dict:
             name = f"{base} ({number})"
             number += 1
         playlists[name] = members - {None}
-    return {"tracks": tracks, "playlists": playlists,
+    return {"tracks": tracks, "playlists": playlists, "files": db.get("files", []),
             "regular": db.get("mhlp", []), "smart": db.get("mhlp_smart", [])}
 
 
@@ -177,6 +188,8 @@ def _write_export_tags(path: Path, track: dict) -> None:
 
 def export_tracks(device: DeviceInfo, tracks: Iterable[dict], folder: Path,
                   progress: Progress = lambda _text: None) -> list[Path]:
+    if getattr(device, "ios_udid", ""):
+        return ios_media.export(device, tracks, folder, progress, _safe_name, _unique_path)
     root = _root(device)
     folder = Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -446,13 +459,30 @@ def add_files(device: DeviceInfo, inputs: Iterable[Path], category: str,
     stops and writes the tracks copied so far, ON_ERROR_SKIP leaves the track
     out and goes on. Without it every failure rolls back.
     """
-    root = _root(device)
     if category not in CATEGORIES:
         raise ValueError("Неизвестная категория.")
     sources = [Path(source).resolve() for source in inputs]
     paths = list(dict.fromkeys(file for source in sources for file in _scan_source(source)))
     if not paths:
         return 0
+    if getattr(device, "ios_udid", ""):
+        if category == "Музыка":
+            rejected = [source.name for source in sources
+                        if source.is_file() and source.suffix.lower() not in AUDIO_EXTENSIONS]
+            if rejected:
+                raise ValueError("Выберите аудиофайлы: " + ", ".join(rejected[:5]))
+            music = [p for p in paths if p.suffix.lower() in AUDIO_EXTENSIONS]
+            if not music:
+                return 0
+            count = ios_import.add_music(device, music, reduce_to, progress, verify_copies)
+            if on_library_committed is not None:
+                on_library_committed(load_library(device))
+            return count
+        if category != "Файлы":
+            raise RuntimeError("На iOS загрузка доступна в разделах «Музыка» и «Файлы».")
+        ios_media.upload(device, paths, progress, _safe_name, verify_copies)
+        return len(paths)
+    root = _root(device)
     if any(p.is_relative_to(root) for p in paths):
         raise ValueError("Источник уже находится на выбранном iPod.")
     if category == "Файлы":
@@ -649,6 +679,14 @@ def delete_items(device: DeviceInfo, track_dbids: Iterable[int] = (),
     The library is rewritten first. Media files are removed only after both
     the binary and SQLite databases have been written successfully.
     """
+    if getattr(device, "ios_udid", ""):
+        requested = {int(dbid) for dbid in track_dbids if dbid is not None}
+        paths = (ios_media.library(device)["files"] if clear else
+                 list(dict.fromkeys(ios_media._file_path(path) for path in raw_paths)))
+        removed = ios_import.delete_music(device, requested, progress, clear=clear) if clear or requested else 0
+        if paths:
+            ios_media.delete_files(device, paths, progress)
+        return removed + len(paths)
     root = _root(device)
     files_root = (root / "Files").resolve()
     music_root = (root / "iPod_Control" / "Music").resolve()

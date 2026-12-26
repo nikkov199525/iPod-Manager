@@ -2,17 +2,10 @@
 setlocal EnableExtensions
 cd /d "%~dp0" || exit /b 1
 
-set "PYTHON_EXE="
-for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
-if not defined PYTHON_EXE for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)" 2^>nul') do if not defined PYTHON_EXE set "PYTHON_EXE=%%P"
-
-if not defined PYTHON_EXE (
-    echo Python 3.13 or newer is required on the build computer.
-    set "RESULT=1"
-    goto :finish
-)
-
-"%PYTHON_EXE%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)"
+set "PYTHON_EXE=py -3"
+py -3 -c "import sys" >nul 2>&1
+if errorlevel 1 set "PYTHON_EXE=python"
+%PYTHON_EXE% -c "import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)"
 if errorlevel 1 (
     echo Python 3.13 or newer is required on the build computer.
     set "RESULT=1"
@@ -32,7 +25,7 @@ if errorlevel 1 (
     goto :finish
 )
 
-"%PYTHON_EXE%" -m venv ".build-venv"
+%PYTHON_EXE% -m venv ".build-venv"
 if errorlevel 1 (
     echo Could not create the build environment.
     set "RESULT=1"
@@ -45,6 +38,9 @@ if errorlevel 1 (
     set "RESULT=1"
     goto :finish
 )
+
+if not exist "bin\ios\libimobiledevice-1.0.dll" "%BUILD_PYTHON%" download_ios.py
+if not exist "bin\ios\libimobiledevice-1.0.dll" goto :copy_failed
 
 "%BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
     --name iPodManager ^
@@ -69,6 +65,13 @@ if not exist "dist\iPodManager\iPodManager.exe" (
     goto :finish
 )
 if not exist "dist\iPodManager\bin" mkdir "dist\iPodManager\bin"
+if not exist "dist\iPodManager\bin\ios" mkdir "dist\iPodManager\bin\ios"
+copy /y "bin\ios\*.dll" "dist\iPodManager\bin\ios\" >nul
+if errorlevel 1 goto :copy_failed
+copy /y "connect-ios.cmd" "dist\iPodManager\connect-ios.cmd" >nul
+if errorlevel 1 goto :copy_failed
+copy /y "README.md" "dist\iPodManager\README.md" >nul
+if errorlevel 1 goto :copy_failed
 copy /y "bin\ffmpeg.exe" "dist\iPodManager\bin\ffmpeg.exe" >nul
 if errorlevel 1 goto :copy_failed
 copy /y "bin\ffprobe.exe" "dist\iPodManager\bin\ffprobe.exe" >nul
@@ -82,6 +85,8 @@ if exist "bin\QTfiles64\CoreAudioToolbox.dll" (
     if errorlevel 1 goto :copy_failed
 )
 copy /y "iOpenPod-LICENSE.txt" "dist\iPodManager\iOpenPod-LICENSE.txt" >nul
+if errorlevel 1 goto :copy_failed
+copy /y "Rustunes-LICENSE.txt" "dist\iPodManager\Rustunes-LICENSE.txt" >nul
 if errorlevel 1 goto :copy_failed
 copy /y "LICENSE" "dist\iPodManager\LICENSE.txt" >nul
 if errorlevel 1 goto :copy_failed
