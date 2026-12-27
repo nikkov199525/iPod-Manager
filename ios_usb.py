@@ -6,6 +6,7 @@ import plistlib
 import socket
 import struct
 import sys
+import time
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -27,6 +28,11 @@ WSL_PORT = 27319
 APPLE_PORT = 27015
 _mux_lock = RLock()
 Strings = c.POINTER(c.c_char_p)
+SERVICE_E_TIMEOUT = -7  # libimobiledevice/service.h
+
+
+class AirTrafficTransportError(OSError):
+    """The connection failed or timed out before a complete protocol response."""
 
 
 @lru_cache(maxsize=1)
@@ -64,7 +70,7 @@ def _device(udid):
     lib, _ = _libraries()
     handle = c.c_void_p()
     if lib.idevice_new(c.byref(handle), udid.encode("ascii")):
-        raise OSError("Устройство отключено. Подключите его и нажмите F2.")
+        raise AirTrafficTransportError("Устройство отключено. Подключите его и нажмите F2.")
     try:
         yield handle
     finally:
@@ -174,29 +180,34 @@ def _airtraffic(device):
         handle = stack.enter_context(_device_on_port(device))
         lockdown = c.c_void_p()
         if lib.lockdownd_client_new_with_handshake(handle, c.byref(lockdown), LABEL):
-            raise OSError("Не удалось подключиться к iOS. Разблокируйте устройство и нажмите F2.")
+            raise AirTrafficTransportError("Не удалось подключиться к iOS. Разблокируйте устройство.")
         stack.callback(lib.lockdownd_client_free, lockdown)
         service = c.c_void_p()
         status = lib.lockdownd_start_service(lockdown, b"com.apple.atc", c.byref(service))
         if status:
-            raise OSError(f"Служба AirTraffic недоступна на устройстве ({status}).")
+            raise AirTrafficTransportError(f"Служба AirTraffic недоступна на устройстве ({status}).")
         stack.callback(lib.lockdownd_service_descriptor_free, service)
         client = c.c_void_p()
         if lib.service_client_new(handle, service, c.byref(client)):
-            raise OSError("Не удалось открыть канал AirTraffic.")
+            raise AirTrafficTransportError("Не удалось открыть канал AirTraffic.")
         stack.callback(lib.service_client_free, client)
         yield lib, client
 
 
-def _receive(lib, client, size, timeout_ms=1500):
+def _receive(lib, client, size, timeout_ms=60000):
+    """Read an exact frame without discarding bytes across temporary timeouts."""
     data = c.create_string_buffer(size)
     position = 0
+    deadline = time.monotonic() + timeout_ms / 1000
     while position < size:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise AirTrafficTransportError(f"Истекло время ожидания AirTraffic ({position}/{size} байт).")
         count = c.c_uint32()
         status = lib.service_receive_with_timeout(client, c.byref(data, position),
-                                                  size - position, c.byref(count), timeout_ms)
-        if status or not count.value:
-            raise OSError(f"Неполный ответ AirTraffic ({status}).")
+                                                  size - position, c.byref(count), min(remaining, 5000))
+        if status not in (0, SERVICE_E_TIMEOUT) or (status == 0 and not count.value):
+            raise AirTrafficTransportError(f"Неполный ответ AirTraffic ({status}, {position}/{size} байт).")
         position += count.value
     return data.raw
 

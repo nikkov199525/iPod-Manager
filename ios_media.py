@@ -128,7 +128,8 @@ def _sqlite_library(path):
                 continue
             track = _track(remote, item["item_pid"], Artist=item.get("item_artist") or item.get("album_artist"),
                            Album=item.get("album"), Genre=item.get("genre"), year=item.get("year"),
-                           trackNumber=item.get("track_number"), bitrate=item.get("bit_rate"))
+                           trackNumber=item.get("track_number"), bitrate=item.get("bit_rate"),
+                           FileSize=item.get("file_size"))
             if item.get("title"):
                 track["Title"] = item["title"]
             if item.get("has_video"):

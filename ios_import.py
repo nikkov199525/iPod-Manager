@@ -40,6 +40,12 @@ HOST_REQUEST = bytes.fromhex(
     "b77126290ad39bb13fecc08c25a9561c517ac11e64905da029e61bdfd0ba22c313"
 )
 BATCH_SIZE = 32
+SYNC_ATTEMPTS = 4
+SYNC_WAIT_SECONDS = 240
+
+
+class BatchVerificationError(OSError):
+    """Some new assets were not fully committed by the device."""
 
 
 def _sign_metadata(reply, data):
@@ -72,22 +78,26 @@ class AirTraffic:
             status = self.lib.service_send(self.client, packet[offset:], len(packet) - offset,
                                            c.byref(count))
             if status or not count.value:
-                raise OSError(f"Не удалось отправить {command} ({status}).")
+                raise ios_usb.AirTrafficTransportError(f"Не удалось отправить {command} ({status}).")
             offset += count.value
 
-    def read(self):
-        size, = struct.unpack("<I", ios_usb._receive(self.lib, self.client, 4, 30000))
+    def read(self, deadline):
+        def receive(size):
+            return ios_usb._receive(self.lib, self.client, size,
+                                    max(1, int((deadline - time.monotonic()) * 1000)))
+
+        size, = struct.unpack("<I", receive(4))
         if not 0 < size <= 4 * 1024 * 1024:
             raise OSError("Недопустимый размер ответа AirTraffic.")
-        message = plistlib.loads(ios_usb._receive(self.lib, self.client, size, 30000))
+        message = plistlib.loads(receive(size))
         if not isinstance(message, dict):
             raise OSError("Неизвестный ответ AirTraffic.")
         return message
 
     def wait(self, commands):
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + SYNC_WAIT_SECONDS
         while time.monotonic() < deadline:
-            reply = self.read()
+            reply = self.read(deadline)
             cmd = reply.get("Command")
             if cmd == "Ping":
                 self.send("Pong")
@@ -98,7 +108,7 @@ class AirTraffic:
                 if reply.get("Session") != self.session:
                     raise OSError("Устройство вернуло ответ другой сессии синхронизации.")
                 return reply
-        raise TimeoutError("Не получено подтверждение синхронизации iOS.")
+        raise ios_usb.AirTrafficTransportError("Не получено подтверждение синхронизации iOS.")
 
     def cancel(self):
         with suppress(Exception):
@@ -181,6 +191,7 @@ class Asset:
     size: int
     digest: bytes
     operation: dict
+    source_key: str = ""
 
     @property
     def pid(self):
@@ -254,19 +265,30 @@ def _remote_digest(afc, path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def _already_present(afc, asset, tracks):
-    item = asset.operation["item"]
+def _matching_track(afc, asset, tracks):
     for track in tracks:
-        if (track.get("Title") != item["title"]
-                or (track.get("Artist") or "") != item["artist"]):
+        # iOS sometimes normalizes the tags. The known file size is a much
+        # cheaper candidate filter, and the digest is the actual proof.
+        size = track.get("FileSize")
+        if size and size != asset.size:
+            continue
+        if not size and track.get("Title") != asset.operation["item"]["title"]:
             continue
         path = track["Location"]
         try:
             if int(afc.stat(path)["st_size"]) == asset.size and _remote_digest(afc, path) == asset.digest:
-                return True
+                return track
         except FileNotFoundError:
             continue
-    return False
+    return None
+
+
+def _source_key(source, reduce_to):
+    # Source content, filename (used as fallback title) and conversion setting.
+    digest = hashlib.sha256(_digest(source))
+    digest.update(source.name.encode("utf-8"))
+    digest.update(str(reduce_to).encode("ascii"))
+    return digest.hexdigest()
 
 
 def _upload_audio(afc, asset, record_path):
@@ -319,7 +341,7 @@ def _asset_requests(reply, assets, old_ids):
     return audio, ancillary
 
 
-def _stage(afc, payload, signature):
+def _stage(afc, payload, signature, record_stage=None):
     # The two staging names are fixed by the protocol. Never overwrite another host's work.
     names = afc.listdir(SYNC_DIR)
     if any(Path(path).name in names for path in (SYNC_FILE, SYNC_FILE + ".cig")):
@@ -327,6 +349,8 @@ def _stage(afc, payload, signature):
     written = []
     try:
         for path, data in ((SYNC_FILE, payload), (SYNC_FILE + ".cig", signature)):
+            if record_stage is not None:
+                record_stage(path, data)
             written.append(path)
             afc.upload(path, io.BytesIO(data))
     except Exception:
@@ -336,7 +360,7 @@ def _stage(afc, payload, signature):
         raise
 
 
-def _sync_operations(device, state, changes, assets, progress, record_path=None):
+def _sync_operations(device, state, changes, assets, progress, record_path=None, record_stage=None):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     operations = [{"operation": "update_db_info", "pid": state.db_pid, "db_info": state.info}]
     operations.extend(changes)
@@ -358,7 +382,7 @@ def _sync_operations(device, state, changes, assets, progress, record_path=None)
             signature = _sign_metadata(ready["DeviceInfo"]["Grappa"], payload)
             progress("Передача изменений медиатеки iOS…")
             with ios_usb.connect(device) as afc:
-                _stage(afc, payload, signature)
+                _stage(afc, payload, signature, record_stage)
             channel.send("FinishedSyncingMetadata", {"SyncTypes": {"Media": 1},
                                                       "DataclassAnchors": {"Media": state.anchor}})
             manifest = channel.wait({"AssetManifest", "SyncFinished"})
@@ -392,12 +416,17 @@ def _verify(device, state, assets, compare_bytes, progress):
             progress(f"Проверка медиатеки iOS: {asset.name}")
             track = by_id.get(asset.pid)
             if not track:
-                raise OSError(f"Трек отсутствует в медиатеке: {asset.name}")
+                raise BatchVerificationError(f"Трек отсутствует в медиатеке: {asset.name}")
             path = track["Location"]
-            if int(afc.stat(path)["st_size"]) != asset.size:
-                raise OSError(f"Размер аудиофайла не совпадает: {asset.name}")
+            try:
+                size = int(afc.stat(path)["st_size"])
+            except FileNotFoundError as exc:
+                raise BatchVerificationError(f"Файл отсутствует на iPod: {asset.name}") from exc
+            if size != asset.size:
+                raise BatchVerificationError(f"Размер аудиофайла не совпадает: {asset.name}")
             if compare_bytes and _remote_digest(afc, path) != asset.digest:
-                raise OSError(f"Содержимое аудиофайла не совпадает: {asset.name}")
+                raise BatchVerificationError(f"Содержимое аудиофайла не совпадает: {asset.name}")
+    return by_id
 
 
 def _verify_deleted(device, before, deleted, playlists, cache, progress):
@@ -452,6 +481,8 @@ def _delete_music(device, track_ids, progress, *, clear=False):
                 try:
                     state = _verify_deleted(device, state, tracks, playlists, cache, progress)
                 except Exception:
+                    if isinstance(exc, ios_usb.AirTrafficTransportError):
+                        raise exc
                     raise RuntimeError(f"Удаление iOS прервано. Подтверждено треков: {deleted}. "
                                        f"Нажмите F2, чтобы проверить медиатеку. {exc}") from exc
             else:
@@ -491,18 +522,87 @@ def _save_pending(journal, pending):
     temporary.replace(journal)
 
 
-def _recover_pending(device, journal, cache, progress):
+def _completed_path(journal):
+    return journal.with_name(journal.stem + "-completed.plist")
+
+
+def _load_completed(journal):
+    path = _completed_path(journal)
+    if path.exists():
+        with path.open("rb") as stream:
+            return plistlib.load(stream)
+    return {"library_id": "", "db_pid": 0, "files": {}}
+
+
+def _same_library(state, record):
+    return (state.library_id, state.db_pid) == (record["library_id"], record["db_pid"])
+
+
+def _remember_completed(journal, completed, state, records, tracks):
+    if completed is None:
+        return
+    if not _same_library(state, completed):
+        completed.update(library_id=state.library_id, db_pid=state.db_pid, files={})
+    for record in records:
+        key = record.get("source_key")
+        track = tracks.get(record["pid"])
+        if key and track:
+            completed["files"][key] = {"pid": record["pid"], "size": record["size"],
+                                        "path": track["Location"]}
+    _save_pending(_completed_path(journal), completed)
+
+
+def _validated_sources(device, completed, cache, progress):
+    if not completed["files"]:
+        return set()
+    progress("Проверка уже перенесённых треков…")
+    known = set()
+    with ios_usb.connect(device) as afc:
+        state = _state(afc, cache)
+        if not _same_library(state, completed):
+            return known
+        tracks = {track["dbid"]: track for track in state.tracks}
+        for key, record in completed["files"].items():
+            track = tracks.get(record["pid"])
+            if not track or track["Location"] != record["path"]:
+                continue
+            try:
+                if int(afc.stat(record["path"])["st_size"]) == record["size"]:
+                    known.add(key)
+            except FileNotFoundError:
+                continue
+    return known
+
+
+def _recover_pending(device, journal, cache, progress, completed=None):
     """Keep verified tracks and remove only incomplete records from our own batch."""
     if not journal.exists():
-        return 0
+        return set()
     with journal.open("rb") as stream:
         pending = plistlib.load(stream)
     progress("Проверка предыдущей передачи iOS…")
     with ios_usb.connect(device) as afc:
         state = _state(afc, cache)
-        if (state.library_id, state.db_pid) != (pending["library_id"], pending["db_pid"]):
+        if not _same_library(state, pending):
             journal.unlink()
-            return 0
+            return set()
+        if not set(pending.get("prior_ids", [])) <= state.item_ids:
+            raise RuntimeError("Перед повторной записью обнаружено изменение прежней медиатеки iOS.")
+        # A cable interruption can leave our signed metadata package in staging.
+        # Only remove files recorded before our write and matching its contents.
+        for path, expected in pending.get("staged", {}).items():
+            if path not in (SYNC_FILE, SYNC_FILE + ".cig"):
+                continue
+            try:
+                actual = io.BytesIO()
+                afc.download(path, actual)
+            except FileNotFoundError:
+                continue
+            data = actual.getvalue()
+            if data == expected or (len(data) >= 32 and expected.startswith(data)):
+                afc.remove(path)
+            else:
+                raise RuntimeError("На iPod остался другой пакет синхронизации. Переподключите устройство.")
         by_id = {track["dbid"]: track for track in state.tracks}
         incomplete = set()
         complete = set()
@@ -524,7 +624,7 @@ def _recover_pending(device, journal, cache, progress):
         _delete_music(device, incomplete, progress)
     with ios_usb.connect(device) as afc:
         state = _state(afc, cache)
-        if (state.library_id, state.db_pid) != (pending["library_id"], pending["db_pid"]):
+        if not _same_library(state, pending):
             raise RuntimeError("Медиатека изменилась во время восстановления.")
         referenced = {track["Location"] for track in state.tracks}
         for record in pending["assets"]:
@@ -538,8 +638,11 @@ def _recover_pending(device, journal, cache, progress):
                     afc.remove(path)
             except FileNotFoundError:
                 pass
+        _remember_completed(journal, completed, state,
+                            [record for record in pending["assets"] if record["pid"] in complete],
+                            {track["dbid"]: track for track in state.tracks})
     journal.unlink()
-    return len(complete)
+    return complete
 
 
 def delete_music(device, track_ids, progress, *, clear=False):
@@ -548,12 +651,23 @@ def delete_music(device, track_ids, progress, *, clear=False):
         return _delete_music(device, track_ids, progress, clear=clear)
 
 
-def _commit_assets(device, assets, cache, progress, verify_copies):
+def _commit_once(device, assets, cache, progress, verify_copies, journal, completed):
     with ios_usb.connect(device) as afc:
         state = _state(afc, cache)
-        batch = [asset for asset in assets if not _already_present(afc, asset, state.tracks)]
+        batch = []
+        matches = []
+        for asset in assets:
+            track = _matching_track(afc, asset, state.tracks)
+            if track:
+                progress(f"Уже на iPod: {asset.name}")
+                matches.append({"pid": track["dbid"], "size": asset.size, "source_key": asset.source_key})
+            else:
+                batch.append(asset)
+        if matches:
+            _remember_completed(journal, completed, state, matches,
+                                {track["dbid"]: track for track in state.tracks})
         if not batch:
-            return 0
+            return set()
         if sum(asset.size for asset in batch) > afc.space()[1]:
             raise OSError("На устройстве недостаточно свободного места.")
         ids = state.item_ids.copy()
@@ -561,9 +675,10 @@ def _commit_assets(device, assets, cache, progress, verify_copies):
             while asset.pid in ids:
                 asset.operation["pid"] = uuid.uuid4().int >> 65
             ids.add(asset.pid)
-    journal = _journal_path(device)
     pending = {"library_id": state.library_id, "db_pid": state.db_pid,
-               "assets": [{"pid": asset.pid, "size": asset.size, "digest": asset.digest}
+               "prior_ids": sorted(state.item_ids),
+               "assets": [{"pid": asset.pid, "size": asset.size, "digest": asset.digest,
+                           "source_key": asset.source_key}
                           for asset in batch]}
     _save_pending(journal, pending)
 
@@ -572,22 +687,67 @@ def _commit_assets(device, assets, cache, progress, verify_copies):
         record["path"] = path
         _save_pending(journal, pending)
 
+    def record_stage(path, data):
+        pending.setdefault("staged", {})[path] = data
+        _save_pending(journal, pending)
+
     try:
-        _sync_operations(device, state, [asset.operation for asset in batch], batch, progress, record_path)
-        _verify(device, state, batch, verify_copies, progress)
+        _sync_operations(device, state, [asset.operation for asset in batch], batch, progress,
+                         record_path, record_stage)
     except Exception as exc:
         try:
-            _verify(device, state, batch, verify_copies, progress)
+            tracks = _verify(device, state, batch, verify_copies, progress)
         except Exception:
-            try:
-                saved = _recover_pending(device, journal, cache, progress)
-            except Exception as recovery_error:
-                raise RuntimeError(f"{exc} Восстановление продолжится при следующей записи. "
-                                   f"{recovery_error}") from exc
-            raise RuntimeError(f"{exc} В этой партии сохранено треков: {saved}.") from exc
+            raise exc
         progress("Ответ о завершении не получен, записи и файлы на iPod проверены.")
+    else:
+        tracks = _verify(device, state, batch, verify_copies, progress)
+    _remember_completed(journal, completed, state, pending["assets"], tracks)
     journal.unlink()
-    return len(batch)
+    return {asset.pid for asset in batch}
+
+
+def _commit_assets(device, assets, cache, progress, verify_copies, completed=None):
+    journal = _journal_path(device)
+    copied = set()
+    remaining = list(assets)
+    limit = len(remaining)
+    attempt = 0
+    last_error = None
+    while remaining:
+        try:
+            if journal.exists():
+                copied.update(_recover_pending(device, journal, cache, progress, completed))
+            remaining = [asset for asset in remaining if asset.pid not in copied]
+            if not remaining:
+                break
+            part = remaining[:limit]
+            copied.update(_commit_once(device, part, cache, progress, verify_copies, journal, completed))
+            del remaining[:len(part)]
+            attempt = 0
+            last_error = None
+        except Exception as exc:
+            retryable = isinstance(exc, (ios_usb.AirTrafficTransportError, BatchVerificationError))
+            # Reconnection may also temporarily fail while reconciling the previous attempt.
+            retryable = retryable or (last_error is not None and journal.exists())
+            last_error = exc
+            attempt += 1
+            if not retryable or attempt == SYNC_ATTEMPTS:
+                if journal.exists():
+                    try:
+                        copied.update(_recover_pending(device, journal, cache, progress, completed))
+                    except Exception as recovery_error:
+                        raise RuntimeError(f"{exc} Восстановление продолжится при следующем F5. "
+                                           f"{recovery_error}") from exc
+                if all(asset.pid in copied for asset in remaining):
+                    return len(copied)
+                raise RuntimeError(f"{exc} В этой партии подтверждено треков: {len(copied)}.") from exc
+            # Old hardware may need shorter sync sessions under load.
+            limit = max(1, limit // 2)
+            progress(f"Связь с iPod прервана. Повтор {attempt + 1} из {SYNC_ATTEMPTS}, "
+                     f"до {limit} треков за раз: {exc}")
+            time.sleep(2 ** (attempt - 1))
+    return len(copied)
 
 
 def add_music(device, sources, reduce_to, progress, verify_copies=True):
@@ -599,14 +759,31 @@ def add_music(device, sources, reduce_to, progress, verify_copies=True):
     workers = min(4, os.cpu_count() or 1, len(sources))
     with _mutation_lock(device) as journal, tempfile.TemporaryDirectory(prefix="ipod-ios-") as temp:
         cache = Path(temp).resolve()
-        _recover_pending(device, journal, cache, progress)
+        completed = _load_completed(journal)
+        for attempt in range(SYNC_ATTEMPTS):
+            try:
+                _recover_pending(device, journal, cache, progress, completed)
+                known = _validated_sources(device, completed, cache, progress)
+                break
+            except OSError as exc:
+                if attempt + 1 == SYNC_ATTEMPTS:
+                    raise
+                progress(f"Проверка предыдущей загрузки, повтор {attempt + 2} из {SYNC_ATTEMPTS}: {exc}")
+                time.sleep(2 ** attempt)
         seen = set()
         todo = iter(enumerate(sources))
         pending = {}
+        processed = 0
 
         def prepare(index, source):
+            key = _source_key(source, reduce_to)
+            if key in known:
+                progress(f"Уже на iPod: {source.name}")
+                return None
             progress(f"Подготовка: {source.name}")
-            return _prepare(source, cache, index, reduce_to)
+            asset = _prepare(source, cache, index, reduce_to)
+            asset.source_key = key
+            return asset
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="iOSAudio") as pool:
             def fill():
@@ -624,13 +801,14 @@ def add_music(device, sources, reduce_to, progress, verify_copies=True):
                     done, waiting = wait(pending, return_when=FIRST_COMPLETED)
                     if waiting:
                         # Coalesce quickly ready files without waiting on long conversions.
-                        extra, _ = wait(waiting, timeout=0.2)
+                        extra, _ = wait(waiting, timeout=2)
                         done.update(extra)
                     ready = []
                     for future in sorted(done, key=pending.get):
                         pending.pop(future)
                         asset = future.result()
-                        ready.append(asset)
+                        if asset is not None:
+                            ready.append(asset)
                     fill()
                     batch = []
                     for asset in ready:
@@ -638,7 +816,9 @@ def add_music(device, sources, reduce_to, progress, verify_copies=True):
                             seen.add(asset.digest)
                             batch.append(asset)
                     if batch:
-                        copied += _commit_assets(device, batch, cache, progress, verify_copies)
+                        copied += _commit_assets(device, batch, cache, progress, verify_copies, completed)
+                    processed += len(done)
+                    progress(f"Обработано: {processed} из {len(sources)}. Добавлено: {copied}.")
                     for asset in ready:
                         if asset.file.parent == cache:
                             asset.file.unlink(missing_ok=True)
@@ -646,5 +826,6 @@ def add_music(device, sources, reduce_to, progress, verify_copies=True):
                 for future in pending:
                     future.cancel()
                 raise RuntimeError(f"Синхронизация iOS прервана. Перед ошибкой подтверждено "
-                                   f"треков: {copied}. Нажмите F2, чтобы проверить медиатеку. {exc}") from exc
+                                   f"треков: {copied}. Повторите F5 для той же папки и битрейта, "
+                                   f"проверенные файлы будут пропущены. {exc}") from exc
     return copied

@@ -1,4 +1,5 @@
 import io
+import ctypes
 import plistlib
 import sqlite3
 import struct
@@ -81,6 +82,30 @@ class IOSDeviceTests(unittest.TestCase):
     def test_invalid_sync_frame(self):
         with self.assertRaises(OSError):
             ios_usb._sync_status(io.BytesIO(struct.pack("<I", 0xffffffff)).read)
+
+    def test_partial_airtraffic_response_survives_timeout(self):
+        chunks = iter([(0, b"ab"), (ios_usb.SERVICE_E_TIMEOUT, b""),
+                       (ios_usb.SERVICE_E_TIMEOUT, b"c"), (0, b"d")])
+
+        def receive(_client, buffer, _size, count, _timeout):
+            status, data = next(chunks)
+            ctypes.memmove(buffer, data, len(data))
+            count._obj.value = len(data)
+            return status
+
+        class Lib:
+            service_receive_with_timeout = staticmethod(receive)
+
+        self.assertEqual(ios_usb._receive(Lib(), None, 4), b"abcd")
+
+    def test_airtraffic_connection_closed_is_retryable(self):
+        class Lib:
+            @staticmethod
+            def service_receive_with_timeout(*_args):
+                return -3
+
+        with self.assertRaises(ios_usb.AirTrafficTransportError):
+            ios_usb._receive(Lib(), None, 4)
 
     @patch.object(ios_usb.sys, "platform", "win32")
     def test_scans_both_transports_and_prefers_wsl(self):
@@ -181,6 +206,8 @@ class IOSDeviceTests(unittest.TestCase):
 
     def test_ready_ios_tracks_sync_during_parallel_conversion(self):
         sources = [self.root / name for name in ("slow.flac", "fast.flac")]
+        for source in sources:
+            source.write_bytes(source.name.encode())
         fast_committed = threading.Event()
         committed = []
 
@@ -192,7 +219,7 @@ class IOSDeviceTests(unittest.TestCase):
             return ios_import.Asset(encoded, source.name, encoded.stat().st_size,
                                     source.name.encode(), {"pid": index + 10})
 
-        def commit(device, assets, cache, progress, verify):
+        def commit(device, assets, cache, progress, verify, completed):
             for asset in assets:
                 self.assertTrue(asset.file.is_file())
                 committed.append(asset.name)
@@ -247,7 +274,49 @@ class IOSDeviceTests(unittest.TestCase):
                 patch.object(ios_import, "_delete_music") as delete:
             afc = connect.return_value.__enter__.return_value
             afc.stat.return_value = {"st_size": "4", "st_ifmt": "S_IFREG"}
-            self.assertEqual(ios_import._recover_pending(self.device, journal, self.root, lambda _: None), 1)
+            self.assertEqual(ios_import._recover_pending(self.device, journal, self.root, lambda _: None), {1})
             self.assertEqual(delete.call_args.args[1], {2})
             afc.remove.assert_called_once_with(partial)
         self.assertFalse(journal.exists())
+
+    def test_retry_reconciles_partial_batch_and_only_retries_missing_asset(self):
+        journal = self.root / "pending.plist"
+        assets = [ios_import.Asset(self.root / f"{pid}.mp3", str(pid), 5, b"same", {"pid": pid})
+                  for pid in (1, 2)]
+
+        def commit(device, batch, cache, progress, verify, pending, completed):
+            if len(batch) == 2:
+                pending.write_bytes(b"pending")
+                raise ios_usb.AirTrafficTransportError("incomplete response")
+            self.assertEqual([a.pid for a in batch], [2])
+            return {2}
+
+        def recover(*_args):
+            journal.unlink()
+            return {1}
+
+        with patch.object(ios_import, "_commit_once", side_effect=commit) as sync, \
+                patch.object(ios_import, "_recover_pending", side_effect=recover), \
+                patch.object(ios_import.time, "sleep"):
+            self.assertEqual(ios_import._commit_assets(self.device, assets, self.root, lambda _: None, True), 2)
+            self.assertEqual(sync.call_count, 2)
+
+    def test_resume_skips_conversion_for_confirmed_source(self):
+        source = self.root / "track.mp3"
+        source.write_bytes(b"song")
+        key = ios_import._source_key(source, 192)
+        with patch.object(ios_import, "_validated_sources", return_value={key}), \
+                patch.object(ios_import, "_prepare") as prepare, \
+                patch.object(ios_import, "_commit_assets") as commit:
+            self.assertEqual(ios_import.add_music(self.device, [source], 192, lambda _: None), 0)
+            prepare.assert_not_called()
+            commit.assert_not_called()
+
+    def test_existing_audio_matches_digest_even_if_ios_changed_tags(self):
+        asset = ios_import.Asset(self.root / "track.mp3", "Track", 5, b"digest", {"pid": 1})
+        track = {"dbid": 2, "Title": "Other title", "Artist": "Other artist", "FileSize": 5,
+                 "Location": "/iTunes_Control/Music/F00/SONG.mp3"}
+        self.afc.stat.side_effect = None
+        self.afc.stat.return_value = {"st_size": "5"}
+        with patch.object(ios_import, "_remote_digest", return_value=b"digest"):
+            self.assertEqual(ios_import._matching_track(self.afc, asset, [track]), track)
